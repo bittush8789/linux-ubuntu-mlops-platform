@@ -37,12 +37,12 @@ To execute the automated setup script, clone this repository onto your target Ub
 # 1. Grant execution permissions to the script
 chmod +x install-mlops-platform.sh
 
-# 2. Run the installer (Do NOT run as root/sudo)
+# 2. Run the installer (Supports root, sudo, or normal user)
 ./install-mlops-platform.sh
 ```
 
-> [!IMPORTANT]
-> The script must be run as a regular user with **sudo privileges**. Do not execute using `sudo ./install-mlops-platform.sh` because Python virtual environments and Minikube should not be configured as root. Sudo access is prompted programmatically for system packages.
+> [!NOTE]
+> The script supports execution as a regular user, via `sudo`, or directly as the `root` user. The script dynamically detects the execution environment, configures workspace paths under the respective user's home directory (handling file permission ownership), and launches Minikube with compatibility flags (`--force`) when executed by root.
 
 ---
 
