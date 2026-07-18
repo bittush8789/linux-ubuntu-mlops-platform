@@ -5,10 +5,31 @@
 #              containing Git, Python3, Docker, Minikube, Helm, Airflow, MinIO,
 #              Prometheus, Grafana, and core ML python packages.
 # Target OS: Ubuntu 24.04 LTS
+# Support: Runs as root, sudo, or normal user.
 # ==============================================================================
 
 # Exit immediately if a command exits with a non-zero status
 set -eo pipefail
+
+# --- User & Path Detection ---
+# Detect whether run directly as root, via sudo, or as a normal user.
+# This prevents directory creation or permissions errors in /root.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    ACTUAL_USER="$SUDO_USER"
+else
+    ACTUAL_USER="$USER"
+fi
+
+# Retrieve home directory of the actual user reliably
+ACTUAL_HOME=$(getent passwd "$ACTUAL_USER" | cut -d: -f6)
+WORKSPACE_DIR="$ACTUAL_HOME/mlops-platform"
+
+# Crucial: Create workspace directory BEFORE doing any logging or file writes
+mkdir -p "$WORKSPACE_DIR"
+LOG_FILE="$WORKSPACE_DIR/install.log"
+touch "$LOG_FILE"
+
+VENV_DIR="$WORKSPACE_DIR/venv"
 
 # --- Color Codes for Logging ---
 RED='\033[0;31m'
@@ -16,11 +37,6 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
-
-# --- Paths ---
-WORKSPACE_DIR="$HOME/mlops-platform"
-LOG_FILE="$WORKSPACE_DIR/install.log"
-VENV_DIR="$WORKSPACE_DIR/venv"
 
 # --- Logging Functions ---
 log_info() {
@@ -39,21 +55,49 @@ log_error() {
     echo -e "${RED}[ERROR] $(date '+%Y-%m-%d %H:%M:%S') - $1${NC}" | tee -a "$LOG_FILE"
 }
 
-# --- Initialization & Root Privilege Check ---
-# Minikube and Python venv cannot run as root. The script must be run as a regular
-# user with sudo privileges. Sudo will be called programmatically for system packages.
-if [[ $EUID -eq 0 ]]; then
-    log_error "This script should not be run as root. Please run as a normal user with sudo privileges."
-    exit 1
-fi
-
-# Ensure workspace directory exists
-mkdir -p "$WORKSPACE_DIR"
-touch "$LOG_FILE"
+# --- Privilege Drop Runner ---
+# Runs a command as the actual normal user if the script is running under sudo/root,
+# ensuring files/folders in the home directory have correct user ownership.
+run_as_user() {
+    local cmd="$1"
+    if [ "$ACTUAL_USER" = "root" ]; then
+        eval "$cmd"
+    else
+        sudo -u "$ACTUAL_USER" env PATH="$PATH" HOME="$ACTUAL_HOME" sh -c "$cmd"
+    fi
+}
 
 log_info "=== Starting Linux Ubuntu MLOps Platform Installation ==="
-log_info "Workspace: $WORKSPACE_DIR"
-log_info "Logs are written to: $LOG_FILE"
+log_info "Running as Actual User: $ACTUAL_USER"
+log_info "Target Home:            $ACTUAL_HOME"
+log_info "Workspace:              $WORKSPACE_DIR"
+
+# --- Step 0: Prerequisite Validation ---
+log_info "Step 0: Validating system prerequisites..."
+
+# Verify internet connectivity
+if ! curl -s --connect-timeout 5 https://www.google.com &>/dev/null; then
+    log_error "No internet connection detected. Please verify your network and try again."
+    exit 1
+fi
+log_success "Internet connection verified."
+
+# Verify OS compatibility
+if [ -f /etc/os-release ]; then
+    OS_NAME=$(grep -oP '(?<=^NAME=").*(?=")' /etc/os-release || echo "Unknown")
+    OS_VERSION=$(grep -oP '(?<=^VERSION_ID=").*(?=")' /etc/os-release || echo "Unknown")
+    log_info "Detected OS: $OS_NAME (Version: $OS_VERSION)"
+else
+    log_warning "Could not verify OS version. Proceeding blindly..."
+fi
+
+# Verify system memory (Minikube requires substantial memory)
+TOTAL_MEM_GB=$(free -g | awk '/^Mem:/{print $2}')
+if [ "$TOTAL_MEM_GB" -lt 4 ]; then
+    log_warning "System has only ${TOTAL_MEM_GB}GB of RAM. Minikube requires at least 4GB (8GB recommended) to run smoothly."
+else
+    log_success "System memory verified (${TOTAL_MEM_GB}GB RAM)."
+fi
 
 # --- Helper function for apt packages installation (Idempotent) ---
 install_apt_package() {
@@ -91,28 +135,27 @@ install_apt_package "build-essential"
 # --- Step 4: Configure Python Virtual Environment & Packages ---
 log_info "Step 4: Setting up Python virtual environment..."
 if [ ! -d "$VENV_DIR" ]; then
-    python3 -m venv "$VENV_DIR" >> "$LOG_FILE" 2>&1
+    # Run venv creation as actual user to preserve user ownership
+    run_as_user "python3 -m venv $VENV_DIR" >> "$LOG_FILE" 2>&1
     log_success "Virtual environment created at $VENV_DIR"
 else
     log_info "Virtual environment already exists. Skipping creation."
 fi
 
 log_info "Activating Python virtual environment and upgrading pip..."
-source "$VENV_DIR/bin/activate"
-pip install --upgrade pip >> "$LOG_FILE" 2>&1
+run_as_user "$VENV_DIR/bin/pip install --upgrade pip" >> "$LOG_FILE" 2>&1
 
 log_info "Installing MLOps and Machine Learning python packages..."
-# Install packages sequentially or as a single batch
-pip install \
+run_as_user "$VENV_DIR/bin/pip install \
     numpy \
     pandas \
     scikit-learn \
     jupyter \
-    "dvc[s3]" \
+    dvc[s3] \
     mlflow \
     fastapi \
     uvicorn \
-    apache-airflow >> "$LOG_FILE" 2>&1
+    apache-airflow" >> "$LOG_FILE" 2>&1
 log_success "Python packages installed successfully."
 
 # --- Step 5: Install Docker Engine ---
@@ -139,12 +182,14 @@ sudo systemctl enable docker >> "$LOG_FILE" 2>&1
 sudo systemctl start docker >> "$LOG_FILE" 2>&1
 
 # Configure Docker to run without sudo for the current user (Idempotent)
-if ! groups "$USER" | grep -q "\bdocker\b"; then
-    log_info "Adding current user '$USER' to the docker group..."
-    sudo usermod -aG docker "$USER"
-    log_warning "User added to 'docker' group. System will spawn commands inside docker shell context."
-else
-    log_info "User '$USER' is already in the docker group."
+if [ "$ACTUAL_USER" != "root" ]; then
+    if ! groups "$ACTUAL_USER" | grep -q "\bdocker\b"; then
+        log_info "Adding user '$ACTUAL_USER' to the docker group..."
+        sudo usermod -aG docker "$ACTUAL_USER"
+        log_warning "User added to 'docker' group. Commands will run using group shells."
+    else
+        log_info "User '$ACTUAL_USER' is already in the docker group."
+    fi
 fi
 
 # --- Step 6: Install kubectl ---
@@ -237,19 +282,39 @@ services:
     restart: unless-stopped
 EOF
 
-# Execute docker compose within a group shell to circumvent immediate group logout requirements
+# Fix permissions of the workspace directory before running Docker Compose
+sudo chown -R "$ACTUAL_USER":"$(id -gn "$ACTUAL_USER")" "$WORKSPACE_DIR" || true
+
+# Execute docker compose
 log_info "Starting containers..."
-sg docker -c "docker compose -f $WORKSPACE_DIR/docker-compose.yml up -d" >> "$LOG_FILE" 2>&1
+if [ "$ACTUAL_USER" = "root" ]; then
+    docker compose -f "$WORKSPACE_DIR/docker-compose.yml" up -d >> "$LOG_FILE" 2>&1
+else
+    # Run under group shell context to preserve access even if docker group membership was just added
+    sg docker -c "docker compose -f $WORKSPACE_DIR/docker-compose.yml up -d" >> "$LOG_FILE" 2>&1
+fi
 log_success "Docker containers (MinIO, Prometheus, Grafana) started successfully."
 
 # --- Step 10: Start Minikube using Docker driver ---
 log_info "Step 10: Launching Minikube Kubernetes cluster..."
-if sg docker -c "minikube status" &>/dev/null; then
-    log_info "Minikube cluster is already running."
+
+# Minikube requires different flags/runners based on root status
+if [ "$ACTUAL_USER" = "root" ]; then
+    if minikube status &>/dev/null; then
+        log_info "Minikube is already running as root."
+    else
+        # Force minikube start if executing directly as root user
+        minikube start --driver=docker --force >> "$LOG_FILE" 2>&1
+        log_success "Minikube cluster started as root."
+    fi
 else
-    # Start minikube targeting local user docker context
-    sg docker -c "minikube start --driver=docker" >> "$LOG_FILE" 2>&1
-    log_success "Minikube cluster started successfully."
+    # Execute under normal user context
+    if run_as_user "sg docker -c 'minikube status'" &>/dev/null; then
+        log_info "Minikube cluster is already running."
+    else
+        run_as_user "sg docker -c 'minikube start --driver=docker'" >> "$LOG_FILE" 2>&1
+        log_success "Minikube cluster started successfully."
+    fi
 fi
 
 # --- Step 11: Verification Subsystem ---
@@ -299,13 +364,22 @@ fi
 log_info "Verifying Docker container services..."
 containers=("mlops-minio" "mlops-prometheus" "mlops-grafana")
 for container in "${containers[@]}"; do
-    if sg docker -c "docker ps --filter name=$container -q" | grep -q .; then
+    if [ "$ACTUAL_USER" = "root" ]; then
+        CONTAINER_RUNNING=$(docker ps --filter name="$container" -q)
+    else
+        CONTAINER_RUNNING=$(sg docker -c "docker ps --filter name=$container -q")
+    fi
+    
+    if [ -n "$CONTAINER_RUNNING" ]; then
         log_success "Container verified running: $container"
     else
         log_error "Container is not running: $container"
         errors=$((errors + 1))
     fi
 done
+
+# Adjust final ownership to match normal user
+sudo chown -R "$ACTUAL_USER":"$(id -gn "$ACTUAL_USER")" "$WORKSPACE_DIR" || true
 
 # Verification results output
 if [ $errors -eq 0 ]; then
